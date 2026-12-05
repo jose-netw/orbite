@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Orbite</title>
+<meta name="description" content="Orbite : une comète, deux orbites, des météores à éviter.">
+<meta name="theme-color" content="#070b1a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Orbite">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #070b1a; color: #fff;
+    touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #hint {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+    width: max-content; max-width: 92vw; box-sizing: border-box;
+    padding: 8px 14px; border-radius: 12px;
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15);
+    font-size: 13px; line-height: 1.35; text-align: center; color: rgba(255,255,255,0.85);
+    pointer-events: none; display: none;
+  }
+  #hint b { color: #4de8ff; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">Pour l'installer : touchez <b>Partager</b> <span aria-hidden="true">⬆︎</span> puis <b>« Sur l'écran d'accueil »</b></div>
+<script>
+(() => {
+  "use strict";
+
+  // ------------------------------------------------------------ constantes
+  const MENU = 0, PLAYING = 1, OVER = 2;
+  const PI = Math.PI;
+  const SPAWN_AHEAD = 1.3 * PI;    // distance (radians) où naissent les objets
+  const REMOVE_BEHIND = 0.55 * PI; // distance derrière le joueur où ils disparaissent
+  const FADE = 0.6;
+  const TRAIL = 22;
+
+  const BG = "#070b1a";
+  const PLAYER = [77, 232, 255];
+  const ROCK = [255, 61, 110];
+  const ROCK_DARK = [140, 20, 60];
+  const GEM = [255, 213, 74];
+  const WHITE = [255, 255, 255];
+
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a < 0 ? 0 : a > 1 ? 1 : a})`;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+
+  // ------------------------------------------------------------ état
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const hint = document.getElementById("hint");
+
+  let state = MENU, paused = false;
+  let w = 0, h = 0, cx = 0, cy = 0, rIn = 0, rOut = 0, unit = 0, m = 0;
+
+  let angle = 0, speed = 0, radius = 0, lane = 1;
+  const trailA = new Float32Array(TRAIL), trailR = new Float32Array(TRAIL);
+  let trailN = 0;
+
+  let things = [];
+  let particles = [];
+  let nextSpawn = 0;
+
+  let score = 0, best = 0, newBest = false;
+  let time = 0, overTimer = 0, flash = 0, clock = 0;
+
+  let stars = [];
+
+  try { best = parseInt(localStorage.getItem("orbite.best") || "0", 10) || 0; } catch (e) { best = 0; }
+  const saveBest = () => { try { localStorage.setItem("orbite.best", String(best)); } catch (e) {} };
+
+  // L'aide « Sur l'écran d'accueil » ne s'affiche que dans Safari sur iPhone/iPad, hors appli installée.
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const standalone = window.navigator.standalone === true ||
+                     window.matchMedia("(display-mode: standalone)").matches;
+  const showInstallHint = isIOS && !standalone;
+
+  // ------------------------------------------------------------ géométrie
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    w = window.innerWidth;
+    h = window.innerHeight;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    cx = w / 2;
+    cy = h * 0.52;
+    m = Math.min(w, h);
+    rOut = m * 0.40;
+    rIn = m * 0.25;
+    unit = m * 0.03;
+
+    stars = [];
+    for (let i = 0; i < 110; i++) {
+      stars.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        s: unit * (0.05 + Math.random() * 0.12),
+        p: Math.random() * 6.28,
+      });
+    }
+    if (state !== PLAYING) resetRound();
+    else radius = laneR(lane);
+  }
+
+  function resetRound() {
+    angle = -PI / 2;
+    speed = 1.7;
+    lane = 1;
+    radius = laneR(lane);
+    things = [];
+    nextSpawn = angle + 1.4;
+    score = 0;
+    time = 0;
+    trailN = 0;
+    newBest = false;
+    paused = false;
+  }
+
+  const laneR = l => l === 0 ? rIn : rOut;
+
+  // ------------------------------------------------------------ entrées
+  function tap() {
+    switch (state) {
+      case MENU:
+        resetRound();
+        state = PLAYING;
+        break;
+      case PLAYING:
+        if (paused) paused = false;
+        else lane = 1 - lane;
+        break;
+      case OVER:
+        if (overTimer > 0.7) {
+          resetRound();
+          state = PLAYING;
+        }
+        break;
+    }
+  }
+
+  canvas.addEventListener("pointerdown", e => { e.preventDefault(); tap(); });
+  window.addEventListener("keydown", e => {
+    if (e.code === "Space" || e.code === "Enter" || e.code === "ArrowUp" || e.code === "ArrowDown") {
+      e.preventDefault();
+      if (!e.repeat) tap();
+    }
+  });
+  // Empêche le zoom, le défilement et le menu contextuel de Safari.
+  ["touchmove", "gesturestart", "gesturechange", "dblclick", "contextmenu"].forEach(t =>
+    document.addEventListener(t, e => e.preventDefault(), { passive: false }));
+
+  // Mise en pause automatique quand l'appli passe en arrière-plan.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && state === PLAYING) paused = true;
+    last = 0;
+  });
+
+  // ------------------------------------------------------------ logique
+  function update(dt) {
+    clock += dt;
+    flash = Math.max(0, flash - dt * 2.5);
+    updateParticles(dt);
+
+    if (state === MENU) {
+      angle += 1.1 * dt;
+      radius = laneR(1);
+      pushTrail();
+      return;
+    }
+    if (state === OVER) {
+      overTimer += dt;
+      return;
+    }
+    if (paused) return;
+
+    time += dt;
+    speed = Math.min(4.2, 1.7 + time * 0.04);
+    angle += speed * dt;
+    const target = laneR(lane);
+    radius += (target - radius) * Math.min(1, dt * 20);
+    pushTrail();
+
+    while (nextSpawn < angle + SPAWN_AHEAD) spawn();
+
+    const px = cx + Math.cos(angle) * radius;
+    const py = cy + Math.sin(angle) * radius;
+
+    for (let i = things.length - 1; i >= 0; i--) {
+      const t = things[i];
+      const d = t.a - angle;
+      if (d < -REMOVE_BEHIND) { things.splice(i, 1); continue; }
+      if (t.taken) continue;
+      const tr = laneR(t.lane);
+      const tx = cx + Math.cos(t.a) * tr;
+      const ty = cy + Math.sin(t.a) * tr;
+      const dist = Math.hypot(tx - px, ty - py);
+      if (t.gem) {
+        if (dist < unit * 1.7) {
+          t.taken = true;
+          score += 3;
+          burst(tx, ty, GEM, 14, 1);
+        }
+      } else {
+        if (dist < unit * 1.45) {
+          crash(px, py);
+          return;
+        }
+        if (!t.passed && d < -0.15) {
+          t.passed = true;
+          score++;
+        }
+      }
+    }
+  }
+
+  function spawn() {
+    const diff = Math.min(1, time / 60);
+    const gap = lerp(1.15, 0.62, diff) + Math.random() * lerp(0.7, 0.35, diff);
+    things.push({ a: nextSpawn, lane: Math.random() < 0.5 ? 0 : 1, gem: false, taken: false, passed: false });
+    if (Math.random() < 0.45) {
+      things.push({ a: nextSpawn + gap * 0.5, lane: Math.random() < 0.5 ? 0 : 1, gem: true, taken: false, passed: false });
+    }
+    nextSpawn += gap;
+  }
+
+  function crash(x, y) {
+    state = OVER;
+    overTimer = 0;
+    flash = 1;
+    burst(x, y, PLAYER, 30, 1.6);
+    burst(x, y, ROCK, 20, 1.2);
+    if (score > best) {
+      best = score;
+      newBest = true;
+      saveBest();
+    }
+  }
+
+  function pushTrail() {
+    for (let i = TRAIL - 1; i > 0; i--) {
+      trailA[i] = trailA[i - 1];
+      trailR[i] = trailR[i - 1];
+    }
+    trailA[0] = angle;
+    trailR[0] = radius;
+    if (trailN < TRAIL) trailN++;
+  }
+
+  function burst(x, y, color, count, power) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * 6.283;
+      const v = unit * (4 + Math.random() * 10) * power;
+      const life = 0.4 + Math.random() * 0.6;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+        life, max: life,
+        size: unit * (0.15 + Math.random() * 0.3),
+        color,
+      });
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 0.96;
+      p.vy *= 0.96;
+    }
+  }
+
+  // ------------------------------------------------------------ dessin
+  function circle(x, y, r, style) {
+    ctx.fillStyle = style;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, PI * 2);
+    ctx.fill();
+  }
+
+  function render() {
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, w, h);
+
+    // étoiles scintillantes
+    for (const s of stars) {
+      const tw = 0.5 + 0.5 * Math.sin(clock * 2 + s.p);
+      circle(s.x, s.y, s.s, rgba(WHITE, (60 + 150 * tw) / 255));
+    }
+
+    // orbites
+    const playing = state === PLAYING;
+    ctx.lineWidth = unit * 0.12;
+    ctx.strokeStyle = rgba(WHITE, (playing && lane === 1 ? 80 : 40) / 255);
+    ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, PI * 2); ctx.stroke();
+    ctx.strokeStyle = rgba(WHITE, (playing && lane === 0 ? 80 : 40) / 255);
+    ctx.beginPath(); ctx.arc(cx, cy, rIn, 0, PI * 2); ctx.stroke();
+
+    // soleil
+    const sunR = rIn * 0.6 * (1 + 0.04 * Math.sin(clock * 2.2));
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, sunR);
+    g.addColorStop(0, "rgb(255,246,192)");
+    g.addColorStop(0.45, "rgb(255,179,0)");
+    g.addColorStop(1, "rgba(255,111,0,0)");
+    circle(cx, cy, sunR, g);
+
+    // météores et étoiles à ramasser
+    for (const t of things) {
+      if (t.taken) continue;
+      const d = t.a - angle;
+      const alpha = Math.min(clamp01((SPAWN_AHEAD - d) / FADE), clamp01((d + REMOVE_BEHIND) / FADE));
+      if (alpha <= 0) continue;
+      const r = laneR(t.lane);
+      const x = cx + Math.cos(t.a) * r;
+      const y = cy + Math.sin(t.a) * r;
+      if (t.gem) drawGem(x, y, alpha);
+      else drawRock(x, y, alpha);
+    }
+
+    // joueur (traînée + comète)
+    if (state !== OVER) {
+      for (let i = trailN - 1; i >= 1; i--) {
+        const k = 1 - i / TRAIL;
+        const x = cx + Math.cos(trailA[i]) * trailR[i];
+        const y = cy + Math.sin(trailA[i]) * trailR[i];
+        circle(x, y, unit * (0.25 + 0.55 * k), rgba(PLAYER, 130 * k * k / 255));
+      }
+      const px = cx + Math.cos(angle) * radius;
+      const py = cy + Math.sin(angle) * radius;
+      circle(px, py, unit * 1.6, rgba(PLAYER, 60 / 255));
+      circle(px, py, unit * 0.85, rgba(PLAYER, 1));
+      circle(px, py, unit * 0.45, "#fff");
+    }
+
+    // particules
+    for (const p of particles) circle(p.x, p.y, p.size, rgba(p.color, p.life / p.max));
+
+    if (flash > 0) {
+      ctx.fillStyle = rgba(WHITE, 140 * flash / 255);
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    drawHud();
+  }
+
+  function drawRock(x, y, alpha) {
+    circle(x, y, unit * 1.55, rgba(ROCK, 55 * alpha / 255));
+    circle(x, y, unit * 0.95, rgba(ROCK, alpha));
+    circle(x - unit * 0.3, y - unit * 0.2, unit * 0.25, rgba(ROCK_DARK, alpha));
+    circle(x + unit * 0.35, y + unit * 0.3, unit * 0.18, rgba(ROCK_DARK, alpha));
+  }
+
+  function drawGem(x, y, alpha) {
+    const s = unit * 0.95;
+    circle(x, y, unit * 1.5, rgba(GEM, 50 * alpha / 255));
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(clock * 120 * PI / 180);
+    ctx.beginPath();
+    ctx.moveTo(0, -s);
+    ctx.lineTo(s * 0.32, -s * 0.32);
+    ctx.lineTo(s, 0);
+    ctx.lineTo(s * 0.32, s * 0.32);
+    ctx.lineTo(0, s);
+    ctx.lineTo(-s * 0.32, s * 0.32);
+    ctx.lineTo(-s, 0);
+    ctx.lineTo(-s * 0.32, -s * 0.32);
+    ctx.closePath();
+    ctx.fillStyle = rgba(GEM, alpha);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function text(str, x, y, size, style) {
+    ctx.font = `bold ${size}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = style;
+    ctx.fillText(str, x, y);
+  }
+
+  function drawHud() {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+
+    if (state === MENU) {
+      text("ORBITE", cx, h * 0.14, m * 0.16, "#fff");
+      text("Record : " + best, cx, h * 0.14 + m * 0.08, m * 0.04, rgba(WHITE, 200 / 255));
+
+      text("Touchez l'écran pour changer d'orbite", cx, h * 0.82, m * 0.042, rgba(WHITE, 220 / 255));
+      text("Évitez les météores", cx, h * 0.82 + m * 0.065, m * 0.042, rgba(ROCK, 1));
+      text("Attrapez les étoiles (+3)", cx, h * 0.82 + m * 0.13, m * 0.042, rgba(GEM, 1));
+
+      const blink = 0.5 + 0.5 * Math.sin(clock * 4);
+      text("TOUCHEZ POUR JOUER", cx, h * 0.72, m * 0.06, rgba(PLAYER, (120 + 135 * blink) / 255));
+      return;
+    }
+
+    if (state === PLAYING) {
+      text(String(score), cx, h * 0.13, m * 0.13, "#fff");
+      text("Record : " + best, cx, h * 0.13 + m * 0.06, m * 0.035, rgba(WHITE, 160 / 255));
+      if (paused) {
+        ctx.fillStyle = "rgba(0,0,0,0.59)";
+        ctx.fillRect(0, 0, w, h);
+        text("PAUSE", cx, cy, m * 0.1, "#fff");
+        text("Touchez pour reprendre", cx, cy + m * 0.09, m * 0.045, "#fff");
+      }
+      return;
+    }
+
+    // OVER
+    const k = clamp01(overTimer / 0.4);
+    ctx.fillStyle = `rgba(0,0,0,${0.63 * k})`;
+    ctx.fillRect(0, 0, w, h);
+    text("PERDU !", cx, cy - m * 0.2, m * 0.11, rgba(ROCK, k));
+    text(String(score), cx, cy + m * 0.04, m * 0.2, rgba(WHITE, k));
+    if (newBest) text("Nouveau record !", cx, cy + m * 0.13, m * 0.05, rgba(GEM, k));
+    else text("Record : " + best, cx, cy + m * 0.13, m * 0.05, rgba(WHITE, k));
+    if (overTimer > 0.7) {
+      const blink = 0.5 + 0.5 * Math.sin(clock * 4);
+      text("Touchez pour rejouer", cx, cy + m * 0.28, m * 0.055, rgba(PLAYER, (120 + 135 * blink) / 255));
+    }
+  }
+
+  // ------------------------------------------------------------ boucle
+  let last = 0;
+  function frame(now) {
+    let dt = last === 0 ? 0 : (now - last) / 1000;
+    last = now;
+    if (dt > 0.05) dt = 0.05;
+    update(dt);
+    render();
+    hint.style.display = showInstallHint && state === MENU ? "block" : "none";
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+  resize();
+  requestAnimationFrame(frame);
+
+  // Hors connexion : le service worker garde le jeu en cache.
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+  }
+})();
+</script>
+</body>
+</html>
